@@ -89,12 +89,15 @@ jobs:
           rm -rf test
 
           if [ -d "_extracted" ]; then
-            SRC="_extracted"
-            [ -f "_extracted/apnabazar-flutter/pubspec.yaml" ] && SRC="_extracted/apnabazar-flutter"
-            if [ ! -f "$SRC/pubspec.yaml" ]; then
-              echo "::error::ZIP ke andar pubspec.yaml nahi mila!"
+            PUB_FOUND=$(find _extracted -maxdepth 5 -type f -name "pubspec.yaml" | head -n 1 || true)
+            if [ -z "$PUB_FOUND" ]; then
+              echo "ZIP file contents:"
+              find _extracted -maxdepth 3 || true
+              echo "::error::ZIP ($ZIP_FILE) ke andar pubspec.yaml nahi mila! Sahi apnabazar-superapp-flutter-v22.2-bonus-tip.zip upload karo."
               exit 1
             fi
+            SRC=$(dirname "$PUB_FOUND")
+            echo "Found Flutter project root inside ZIP: $SRC"
             rm -rf lib && cp -r "$SRC/lib" .
             cp -f "$SRC/pubspec.yaml" .
             [ -f "$SRC/analysis_options.yaml" ] && cp -f "$SRC/analysis_options.yaml" .
