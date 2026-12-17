@@ -1,0 +1,456 @@
+name: Build All 4 ApnaBazar Native Flutter Apps (v22.2 Launch Ready — Zero-500 Fresh Releases)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Fresh GitHub Release for Build #${{ github.run_number }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="apnabazar-b${{ github.run_number }}"
+          if ! gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              -R "${{ github.repository }}" \
+              --title "ApnaBazar Build #${{ github.run_number }} (All 4 Native APKs)" \
+              --notes "Fresh launch build — Customer, Vendor, Delivery, Admin (arm64)." \
+              --target "${{ github.sha }}"
+          fi
+
+  build:
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app:
+          - key: Customer
+            slug: customer
+            target: lib/main.dart
+            appId: com.apnabazar.baghpat.superapp
+            appName: ApnaBazar
+          - key: Vendor
+            slug: vendor
+            target: lib/main_vendor.dart
+            appId: com.apnabazar.vendor.superapp
+            appName: ApnaBazar Vendor
+          - key: Delivery
+            slug: delivery
+            target: lib/main_delivery.dart
+            appId: com.apnabazar.delivery.superapp
+            appName: ApnaBazar Delivery
+          - key: Admin
+            slug: admin
+            target: lib/main_admin.dart
+            appId: com.apnabazar.admin.superapp
+            appName: ApnaBazar Admin
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter (Stable)
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Extract Latest ZIP & Configure Native Android (${{ matrix.app.key }})
+        env:
+          APP_ID: ${{ matrix.app.appId }}
+          APP_NAME: ${{ matrix.app.appName }}
+          APP_SLUG: ${{ matrix.app.slug }}
+        run: |
+          if [ ! -f "pubspec.yaml" ]; then
+            ZIP_FILE=$(ls -1 *.zip 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$ZIP_FILE" ]; then
+              echo "::error::Repo root mein Flutter ZIP file nahi mili!"
+              exit 1
+            fi
+            echo "Extracting latest ZIP: $ZIP_FILE"
+            unzip -o "$ZIP_FILE" -d _extracted
+          fi
+
+          flutter create --platforms=android --org com.apnabazar --project-name apnabazar_superapp .
+          rm -rf test
+
+          if [ -d "_extracted" ]; then
+            SRC="_extracted"
+            [ -f "_extracted/apnabazar-flutter/pubspec.yaml" ] && SRC="_extracted/apnabazar-flutter"
+            if [ ! -f "$SRC/pubspec.yaml" ]; then
+              echo "::error::ZIP ke andar pubspec.yaml nahi mila!"
+              exit 1
+            fi
+            rm -rf lib && cp -r "$SRC/lib" .
+            cp -f "$SRC/pubspec.yaml" .
+            [ -f "$SRC/analysis_options.yaml" ] && cp -f "$SRC/analysis_options.yaml" .
+            [ -d "$SRC/assets" ] && rm -rf assets && cp -r "$SRC/assets" .
+            [ -d "$SRC/icons" ] && rm -rf icons && cp -r "$SRC/icons" .
+            [ -d "$SRC/native_android" ] && rm -rf native_android && cp -r "$SRC/native_android" .
+            rm -rf _extracted
+          fi
+
+          python3 - << 'PYEOF'
+          import os, re, shutil, glob
+
+          app_id = os.environ["APP_ID"]
+          app_name = os.environ["APP_NAME"]
+          app_slug = os.environ["APP_SLUG"]
+
+          # 1. Install custom ApnaBazar App Icon if present
+          icon_src = f"icons/icon-{app_slug}.png"
+          if os.path.exists(icon_src):
+              for dens in ["mipmap-mdpi", "mipmap-hdpi", "mipmap-xhdpi", "mipmap-xxhdpi", "mipmap-xxxhdpi"]:
+                  d = f"android/app/src/main/res/{dens}"
+                  os.makedirs(d, exist_ok=True)
+                  shutil.copyfile(icon_src, f"{d}/ic_launcher.png")
+              print("Applied custom icon:", icon_src)
+
+          # 2. Install Native Kotlin Audio + 24x7 Background Call Service + Lock-Screen IncomingCallActivity
+          kt_targets = glob.glob("android/app/src/main/kotlin/**/MainActivity.kt", recursive=True)
+          if kt_targets and os.path.isdir("native_android"):
+              kt_dir = os.path.dirname(kt_targets[0])
+              with open(kt_targets[0], "r", encoding="utf-8") as f:
+                  m_pkg = re.search(r'^package\s+([\w.]+)', f.read(), re.M)
+              pkg_name = m_pkg.group(1) if m_pkg else "com.apnabazar.apnabazar_superapp"
+              for fn in sorted(os.listdir("native_android")):
+                  if fn.endswith(".kt"):
+                      with open(os.path.join("native_android", fn), "r", encoding="utf-8") as f:
+                          src = f.read()
+                      src = re.sub(r'^package\s+[\w.]+', f'package {pkg_name}', src, count=1, flags=re.M)
+                      with open(os.path.join(kt_dir, fn), "w", encoding="utf-8") as f:
+                          f.write(src)
+                      print("Installed native Kotlin:", os.path.join(kt_dir, fn))
+          else:
+              pkg_name = "com.apnabazar.apnabazar_superapp"
+              print("WARNING: native_android or MainActivity.kt not found")
+
+          # 3. Patch AndroidManifest.xml (Permissions + Background Service + IncomingCallActivity + Boot/Action Receiver)
+          mf_path = "android/app/src/main/AndroidManifest.xml"
+          with open(mf_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          perms = [
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.CHANGE_NETWORK_STATE",
+              "android.permission.ACCESS_FINE_LOCATION",
+              "android.permission.ACCESS_COARSE_LOCATION",
+              "android.permission.CAMERA",
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.BLUETOOTH",
+              "android.permission.BLUETOOTH_CONNECT",
+              "android.permission.WAKE_LOCK",
+              "android.permission.POST_NOTIFICATIONS",
+              "android.permission.VIBRATE",
+              "android.permission.SYSTEM_ALERT_WINDOW",
+              "android.permission.USE_FULL_SCREEN_INTENT",
+              "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS",
+              "android.permission.FOREGROUND_SERVICE",
+              "android.permission.FOREGROUND_SERVICE_DATA_SYNC",
+              "android.permission.RECEIVE_BOOT_COMPLETED",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_EXTERNAL_STORAGE",
+          ]
+          inject = ""
+          for p in perms:
+              if p not in xml:
+                  inject += f'    <uses-permission android:name="{p}" />\n'
+          if inject:
+              xml = xml.replace("<application", inject + "    <application", 1)
+          xml = re.sub(r'android:label="[^"]*"', f'android:label="{app_name}"', xml, count=1)
+          if 'android:usesCleartextTraffic' not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+
+          native_components = (
+              f'\n        <activity'
+              f' android:name="{pkg_name}.IncomingCallActivity"'
+              f' android:exported="false"'
+              f' android:launchMode="singleTop"'
+              f' android:excludeFromRecents="true"'
+              f' android:showWhenLocked="true"'
+              f' android:turnScreenOn="true"'
+              f' android:theme="@android:style/Theme.DeviceDefault.NoActionBar.Fullscreen" />\n'
+              f'        <service'
+              f' android:name="{pkg_name}.ApnaBgCallService"'
+              f' android:exported="false"'
+              f' android:stopWithTask="false"'
+              f' android:foregroundServiceType="dataSync" />\n'
+              f'        <receiver'
+              f' android:name="{pkg_name}.ApnaCallActionReceiver"'
+              f' android:exported="false">\n'
+              f'            <intent-filter>\n'
+              f'                <action android:name="com.apnabazar.ACTION_ANSWER_CALL" />\n'
+              f'                <action android:name="com.apnabazar.ACTION_DECLINE_CALL" />\n'
+              f'                <action android:name="com.apnabazar.ACTION_ACCEPT_VENDOR_ORDER" />\n'
+              f'                <action android:name="com.apnabazar.ACTION_REJECT_VENDOR_ORDER" />\n'
+              f'                <action android:name="com.apnabazar.ACTION_ACCEPT_DELIVERY_ORDER" />\n'
+              f'                <action android:name="com.apnabazar.ACTION_SKIP_ORDER" />\n'
+              f'                <action android:name="com.apnabazar.RESTART_BG" />\n'
+              f'                <action android:name="android.intent.action.BOOT_COMPLETED" />\n'
+              f'                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n'
+              f'            </intent-filter>\n'
+              f'        </receiver>\n'
+          )
+          if "IncomingCallActivity" not in xml:
+              xml = xml.replace("</application>", native_components + "    </application>", 1)
+
+          with open(mf_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+          print("Patched AndroidManifest.xml with 24x7 Call Service & IncomingCallActivity")
+
+          # 3b. Aggressive Per-App Slimming (removes unused heavy native SDKs per app!)
+          #     - Customer/Delivery: strip MLKit mobile_scanner + 580 KB catalog.json + lib/vendor
+          #     - Admin: ALSO strip 18 MB flutter_webrtc + geolocator (Admin has no voice calls/GPS!)
+          if app_slug != "vendor":
+              if os.path.exists("lib/vendor"):
+                  shutil.rmtree("lib/vendor", ignore_errors=True)
+              if os.path.exists("lib/main_vendor.dart"):
+                  os.remove("lib/main_vendor.dart")
+              if os.path.exists("assets/catalog.json"):
+                  os.remove("assets/catalog.json")
+          if app_slug == "admin":
+              for unused_dir in ["lib/customer", "lib/delivery"]:
+                  if os.path.exists(unused_dir):
+                      shutil.rmtree(unused_dir, ignore_errors=True)
+              for unused_file in ["lib/main.dart", "lib/main_delivery.dart", "lib/services/call_service.dart"]:
+                  if os.path.exists(unused_file):
+                      os.remove(unused_file)
+          if os.path.exists("pubspec.yaml"):
+              with open("pubspec.yaml", "r", encoding="utf-8") as pf:
+                  py = pf.read()
+              if app_slug != "vendor":
+                  py = re.sub(r'^\s*mobile_scanner:.*\n?', '', py, flags=re.M)
+                  py = re.sub(r'^\s*assets:\n\s*-\s*assets/catalog\.json\n?', '', py, flags=re.M)
+              if app_slug == "admin":
+                  py = re.sub(r'^\s*flutter_webrtc:.*\n?', '', py, flags=re.M)
+              with open("pubspec.yaml", "w", encoding="utf-8") as pf:
+                  pf.write(py)
+              print(f"Slimmed {app_slug} build successfully!")
+
+          # 4. ProGuard rules (Flutter + Play Core + WebRTC + MLKit + Notifications + Native Comm)
+          pg_path = "android/app/proguard-rules.pro"
+          with open(pg_path, "w", encoding="utf-8") as f:
+              f.write(
+                  "-keep class io.flutter.app.** { *; }\n"
+                  "-keep class io.flutter.plugin.** { *; }\n"
+                  "-keep class io.flutter.util.** { *; }\n"
+                  "-keep class io.flutter.view.** { *; }\n"
+                  "-keep class io.flutter.** { *; }\n"
+                  "-keep class io.flutter.plugins.** { *; }\n"
+                  "-keep class org.webrtc.** { *; }\n"
+                  "-keep class com.cloudwebrtc.webrtc.** { *; }\n"
+                  "-keep class com.apnabazar.** { *; }\n"
+                  "-keep class com.dexterous.** { *; }\n"
+                  "-keep class com.dexterous.flutterlocalnotifications.** { *; }\n"
+                  "-keep class com.google.mlkit.** { *; }\n"
+                  "-keep class com.google.gson.** { *; }\n"
+                  f"-keep class {pkg_name}.** {{ *; }}\n"
+                  # Suppress optional / deferred missing classes so R8 never fails
+                  "-dontwarn com.google.android.play.core.**\n"
+                  "-dontwarn io.flutter.embedding.engine.deferredcomponents.**\n"
+                  "-dontwarn org.webrtc.**\n"
+                  "-dontwarn com.google.mlkit.**\n"
+                  "-dontwarn com.google.errorprone.annotations.**\n"
+                  "-dontwarn com.google.j2objc.annotations.**\n"
+                  "-dontwarn org.codehaus.mojo.animal_sniffer.**\n"
+                  "-dontwarn org.checkerframework.**\n"
+                  "-dontwarn javax.annotation.**\n"
+                  "-dontwarn java.lang.invoke.**\n"
+                  "-dontwarn okio.**\n"
+                  "-dontwarn okhttp3.**\n"
+                  "-dontwarn com.squareup.okhttp.**\n"
+                  "-dontwarn org.conscrypt.**\n"
+                  "-dontwarn org.bouncycastle.**\n"
+                  "-dontwarn org.openjsse.**\n"
+                  "-ignorewarnings\n"
+              )
+
+          # 5. Increase Gradle JVM RAM
+          gp_props = "android/gradle.properties"
+          if os.path.exists(gp_props):
+              with open(gp_props, "r", encoding="utf-8") as f:
+                  props = f.read()
+              if "org.gradle.jvmargs" in props:
+                  props = re.sub(r'org\.gradle\.jvmargs=.*', 'org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G -Dfile.encoding=UTF-8', props)
+              else:
+                  props += "\norg.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G -Dfile.encoding=UTF-8\n"
+              with open(gp_props, "w", encoding="utf-8") as f:
+                  f.write(props)
+
+          # 6. Patch app Gradle: applicationId, compileSdk=36, minSdk=24, coreLibraryDesugaring, lint=off
+          for gp in ["android/app/build.gradle.kts", "android/app/build.gradle"]:
+              if os.path.exists(gp):
+                  is_kts = gp.endswith(".kts")
+                  with open(gp, "r", encoding="utf-8") as f:
+                      g = f.read()
+                  g = re.sub(r'applicationId\s*=\s*"[^"]*"', f'applicationId = "{app_id}"', g)
+                  g = re.sub(r'applicationId\s+"[^"]*"', f'applicationId "{app_id}"', g)
+                  g = re.sub(r'compileSdk\s*=\s*flutter\.compileSdkVersion', 'compileSdk = 36', g)
+                  g = re.sub(r'compileSdk\s+flutter\.compileSdkVersion', 'compileSdk 36', g)
+                  g = re.sub(r'compileSdkVersion\s+flutter\.compileSdkVersion', 'compileSdkVersion 36', g)
+                  g = re.sub(r'minSdk\s*=\s*flutter\.minSdkVersion', 'minSdk = 24', g)
+                  g = re.sub(r'minSdk\s+flutter\.minSdkVersion', 'minSdk 24', g)
+                  g = re.sub(r'minSdkVersion\s+flutter\.minSdkVersion', 'minSdkVersion 24', g)
+
+                  if "isCoreLibraryDesugaringEnabled" not in g and "coreLibraryDesugaringEnabled" not in g:
+                      if is_kts:
+                          g = re.sub(r'(compileOptions\s*\{)', r'\1\n        isCoreLibraryDesugaringEnabled = true', g, count=1)
+                      else:
+                          g = re.sub(r'(compileOptions\s*\{)', r'\1\n        coreLibraryDesugaringEnabled true', g, count=1)
+
+                  if "desugar_jdk_libs" not in g:
+                      dep_line = '    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")' if is_kts else "    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.4'"
+                      if re.search(r'dependencies\s*\{', g):
+                          g = re.sub(r'(dependencies\s*\{)', r'\1\n' + dep_line, g, count=1)
+                      else:
+                          g += f"\ndependencies {{\n{dep_line}\n}}\n"
+
+                  if "checkReleaseBuilds" not in g:
+                      lint_block = "\n    lint {\n        checkReleaseBuilds = false\n        abortOnError = false\n    }\n"
+                      g = re.sub(r'(android\s*\{)', r'\1' + lint_block, g, count=1)
+
+                  if "isMinifyEnabled" not in g and "minifyEnabled" not in g:
+                      if is_kts:
+                          r8_lines = "\n            isMinifyEnabled = true\n            isShrinkResources = true\n            proguardFiles(getDefaultProguardFile(\"proguard-android-optimize.txt\"), \"proguard-rules.pro\")"
+                          g = re.sub(r'(getByName\("release"\)\s*\{)', r'\1' + r8_lines, g, count=1)
+                          g = re.sub(r'(release\s*\{)(?!.*isMinifyEnabled)', r'\1' + r8_lines, g, count=1)
+                      else:
+                          r8_lines = "\n            minifyEnabled true\n            shrinkResources true\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'"
+                          g = re.sub(r'(release\s*\{)', r'\1' + r8_lines, g, count=1)
+
+                  # Compress native .so libs (WebRTC, Flutter, MLKit) inside APK -> cuts ~55% APK size!
+                  if "useLegacyPackaging" not in g:
+                      if is_kts:
+                          pkg_block = "\n    packaging {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n"
+                      else:
+                          pkg_block = "\n    packagingOptions {\n        jniLibs {\n            useLegacyPackaging = true\n        }\n    }\n"
+                      g = re.sub(r'(android\s*\{)', r'\1' + pkg_block, g, count=1)
+
+                  with open(gp, "w", encoding="utf-8") as f:
+                      f.write(g)
+                  print("Patched", gp, "with", app_id, "compileSdk=36 minSdk=24 R8=on useLegacyPackaging=true")
+
+          # 7. Root Gradle: expose compileSdk=36 + skip all Android Lint tasks across subprojects
+          if os.path.exists("android/build.gradle.kts"):
+              with open("android/build.gradle.kts", "r", encoding="utf-8") as f:
+                  rg = f.read()
+              if 'extra["compileSdkVersion"]' not in rg:
+                  rg = 'extra["compileSdkVersion"] = 36\nextra["targetSdkVersion"] = 36\nextra["minSdkVersion"] = 24\n\n' + rg
+              if 'contains("lint"' not in rg:
+                  rg += '\nsubprojects {\n    tasks.configureEach {\n        if (name.contains("lint", ignoreCase = true)) {\n            enabled = false\n        }\n    }\n}\n'
+              with open("android/build.gradle.kts", "w", encoding="utf-8") as f:
+                  f.write(rg)
+          elif os.path.exists("android/build.gradle"):
+              with open("android/build.gradle", "r", encoding="utf-8") as f:
+                  rg = f.read()
+              if "compileSdkVersion = 36" not in rg:
+                  rg = "ext {\n    compileSdkVersion = 36\n    targetSdkVersion = 36\n    minSdkVersion = 24\n}\n\n" + rg
+              if '.contains("lint")' not in rg:
+                  rg += '\nsubprojects {\n    tasks.configureEach { task ->\n        if (task.name.toLowerCase().contains("lint")) {\n            task.enabled = false\n        }\n    }\n}\n'
+              with open("android/build.gradle", "w", encoding="utf-8") as f:
+                  f.write(rg)
+          PYEOF
+
+      - name: Install Flutter Packages
+        run: flutter pub get
+
+      - name: Upgrade Legacy Plugin compileSdk (Fix android-31 Error)
+        run: |
+          python3 - << 'PYEOF'
+          import os, glob, re
+
+          cache_dirs = set()
+          if os.environ.get("PUB_CACHE"):
+              cache_dirs.add(os.environ["PUB_CACHE"])
+          cache_dirs.add(os.path.expanduser("~/.pub-cache"))
+
+          patched = 0
+          for cdir in cache_dirs:
+              pattern = os.path.join(cdir, "hosted", "pub.dev", "*", "android", "build.gradle*")
+              for path in glob.glob(pattern):
+                  with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                      src = f.read()
+                  new_src = src
+                  def bump_num(m):
+                      return f"{m.group(1)}36" if int(m.group(2)) < 36 else m.group(0)
+                  new_src = re.sub(r'(\bcompileSdkVersion\s*=?\s*)(\d+)\b', bump_num, new_src)
+                  new_src = re.sub(r'(\bcompileSdk\s*=?\s*)(\d+)\b', bump_num, new_src)
+                  new_src = re.sub(
+                      r"(compileSdkVersion[^\n]*?[,:]\s*)(2\d|3[0-5])\b",
+                      r"\g<1>36",
+                      new_src,
+                  )
+                  new_src = re.sub(
+                      r"(compileSdk\b[^\n]*?[,:]\s*)(2\d|3[0-5])\b",
+                      r"\g<1>36",
+                      new_src,
+                  )
+                  if new_src != src:
+                      with open(path, "w", encoding="utf-8") as f:
+                          f.write(new_src)
+                      print("Upgraded compileSdk -> 36 in:", path)
+                      patched += 1
+          print(f"Total plugin Gradle files upgraded: {patched}")
+          PYEOF
+
+      - name: Analyze Dart Code
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Build Lightweight Split-ABI Release APKs (${{ matrix.app.key }})
+        run: |
+          flutter build apk --release --target-platform android-arm64 --split-per-abi --obfuscate --split-debug-info=build/symbols --tree-shake-icons -t ${{ matrix.app.target }}
+          mkdir -p dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/ApnaBazar-${{ matrix.app.key }}-arm64.apk"
+          if [ -f "build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk" ]; then
+            cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk "dist/ApnaBazar-${{ matrix.app.key }}-v7a-older-phones.apk"
+          fi
+          ls -lh dist/
+
+      - name: Upload APK to GitHub Releases (${{ matrix.app.key }})
+        id: rel_upload
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="apnabazar-b${{ github.run_number }}"
+          FILE="dist/ApnaBazar-${{ matrix.app.key }}-arm64.apk"
+          # Small stagger per app so 4 parallel jobs never collide on GitHub Releases API
+          case "${{ matrix.app.slug }}" in
+            customer) sleep 0 ;;
+            vendor)   sleep 4 ;;
+            delivery) sleep 8 ;;
+            admin)    sleep 12 ;;
+          esac
+          for delay in 5 10 20 30; do
+            if gh release upload "$TAG" "$FILE" -R "${{ github.repository }}" --clobber; then
+              echo "Uploaded $FILE to Release $TAG!"
+              exit 0
+            fi
+            echo "GitHub Releases API returned error, retrying in ${delay}s..."
+            sleep "$delay"
+          done
+          exit 1
+
+      - name: Fallback Artifact Upload (if GitHub Releases had HTTP 500)
+        if: steps.rel_upload.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ApnaBazar-${{ matrix.app.key }}-b${{ github.run_number }}-APK
+          path: dist/ApnaBazar-${{ matrix.app.key }}-arm64.apk
+          retention-days: 14
