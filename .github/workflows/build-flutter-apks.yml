@@ -80,29 +80,6 @@ jobs:
             gradle-${{ runner.os }}-${{ matrix.app.slug }}-
             gradle-${{ runner.os }}-
 
-      - name: Configure Google Maven Central Mirror (Bypass Maven 429)
-        run: |
-          mkdir -p ~/.gradle/init.d
-          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
-          def gcsMirror = "https://maven-central.storage-download.googleapis.com/maven2/"
-          gradle.beforeSettings { settings ->
-              settings.pluginManagement.repositories {
-                  maven { url = gcsMirror }
-              }
-          }
-          allprojects {
-              buildscript {
-                  repositories {
-                      maven { url = gcsMirror }
-                  }
-              }
-              repositories {
-                  maven { url = gcsMirror }
-              }
-          }
-          EOF
-          echo "Configured Google Maven Central Mirror in ~/.gradle/init.d/maven-mirror.gradle"
-
       - name: Extract Latest ZIP & Configure Native Android (${{ matrix.app.key }})
         env:
           APP_ID: ${{ matrix.app.appId }}
@@ -383,10 +360,24 @@ jobs:
                       f.write(g)
                   print("Patched", gp, "with", app_id, "compileSdk=36 minSdk=24 R8=on useLegacyPackaging=true")
 
-          # 7. Root Gradle: expose compileSdk=36 + skip all Android Lint tasks across subprojects
+          # 7. Root & Settings Gradle: expose compileSdk=36, add Google Maven Central mirror (safe, no init.d conflict), skip Lint
+          gcs_url = "https://maven-central.storage-download.googleapis.com/maven2/"
+          for sg in ["android/settings.gradle.kts", "android/settings.gradle"]:
+              if os.path.exists(sg):
+                  with open(sg, "r", encoding="utf-8") as f:
+                      s_txt = f.read()
+                  if gcs_url not in s_txt and "mavenCentral()" in s_txt:
+                      mirror_line = f'maven {{ url = uri("{gcs_url}") }}\n        mavenCentral()' if sg.endswith(".kts") else f'maven {{ url "{gcs_url}" }}\n        mavenCentral()'
+                      s_txt = s_txt.replace("mavenCentral()", mirror_line)
+                      with open(sg, "w", encoding="utf-8") as f:
+                          f.write(s_txt)
+                      print("Added Google Maven mirror safely in:", sg)
+
           if os.path.exists("android/build.gradle.kts"):
               with open("android/build.gradle.kts", "r", encoding="utf-8") as f:
                   rg = f.read()
+              if gcs_url not in rg and "mavenCentral()" in rg:
+                  rg = rg.replace("mavenCentral()", f'maven {{ url = uri("{gcs_url}") }}\n        mavenCentral()')
               if 'extra["compileSdkVersion"]' not in rg:
                   rg = 'extra["compileSdkVersion"] = 36\nextra["targetSdkVersion"] = 36\nextra["minSdkVersion"] = 24\n\n' + rg
               if 'contains("lint"' not in rg:
@@ -396,6 +387,8 @@ jobs:
           elif os.path.exists("android/build.gradle"):
               with open("android/build.gradle", "r", encoding="utf-8") as f:
                   rg = f.read()
+              if gcs_url not in rg and "mavenCentral()" in rg:
+                  rg = rg.replace("mavenCentral()", f'maven {{ url "{gcs_url}" }}\n        mavenCentral()')
               if "compileSdkVersion = 36" not in rg:
                   rg = "ext {\n    compileSdkVersion = 36\n    targetSdkVersion = 36\n    minSdkVersion = 24\n}\n\n" + rg
               if '.contains("lint")' not in rg:
