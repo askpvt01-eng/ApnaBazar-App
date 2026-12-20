@@ -1,4 +1,4 @@
-name: Build All 4 ApnaBazar Native Flutter Apps (v22.2 Launch Ready — Zero-500 Fresh Releases)
+name: Build All 4 ApnaBazar Native Flutter Apps (v22.9.5 — Zero-429 Maven Mirror & Auto-Retry)
 
 on:
   push:
@@ -68,6 +68,40 @@ jobs:
         with:
           channel: 'stable'
           cache: true
+
+      - name: Cache Gradle & Maven Artifacts (Prevent 429 Rate Limits)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ matrix.app.slug }}-${{ hashFiles('*.zip', 'pubspec.yaml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-${{ matrix.app.slug }}-
+            gradle-${{ runner.os }}-
+
+      - name: Configure Google Maven Central Mirror (Bypass Maven 429)
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat << 'EOF' > ~/.gradle/init.d/maven-mirror.gradle
+          def gcsMirror = "https://maven-central.storage-download.googleapis.com/maven2/"
+          gradle.beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = gcsMirror }
+              }
+          }
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven { url = gcsMirror }
+                  }
+              }
+              repositories {
+                  maven { url = gcsMirror }
+              }
+          }
+          EOF
+          echo "Configured Google Maven Central Mirror in ~/.gradle/init.d/maven-mirror.gradle"
 
       - name: Extract Latest ZIP & Configure Native Android (${{ matrix.app.key }})
         env:
@@ -417,7 +451,31 @@ jobs:
 
       - name: Build Lightweight Split-ABI Release APKs (${{ matrix.app.key }})
         run: |
-          flutter build apk --release --target-platform android-arm64 --split-per-abi --obfuscate --split-debug-info=build/symbols --tree-shake-icons -t ${{ matrix.app.target }}
+          # Stagger parallel Gradle starts so 4 runners never burst Maven Central at the exact same second
+          case "${{ matrix.app.slug }}" in
+            customer) sleep 0 ;;
+            vendor)   sleep 10 ;;
+            delivery) sleep 20 ;;
+            admin)    sleep 30 ;;
+          esac
+
+          BUILD_OK=0
+          for attempt in 1 2 3; do
+            echo "=== Gradle APK build attempt $attempt/3 (${{ matrix.app.key }}) ==="
+            if flutter build apk --release --target-platform android-arm64 --split-per-abi --obfuscate --split-debug-info=build/symbols --tree-shake-icons -t ${{ matrix.app.target }}; then
+              BUILD_OK=1
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              WAIT=$((attempt * 25))
+              echo "Build failed (possible Maven 429 / transient network error). Retrying in ${WAIT}s..."
+              sleep "$WAIT"
+            fi
+          done
+          if [ "$BUILD_OK" -ne 1 ]; then
+            echo "::error::APK build failed after 3 attempts for ${{ matrix.app.key }}"
+            exit 1
+          fi
           mkdir -p dist
           cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/ApnaBazar-${{ matrix.app.key }}-arm64.apk"
           if [ -f "build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk" ]; then
