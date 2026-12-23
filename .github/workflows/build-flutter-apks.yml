@@ -1,4 +1,4 @@
-name: Build All 4 ApnaBazar Native Flutter Apps (v22.9.5 — Zero-429 Maven Mirror & Auto-Retry)
+name: Build All 4 ApnaBazar Native Flutter Apps (v22.16.1 — Fixed Assets & Zero-429)
 
 on:
   push:
@@ -250,7 +250,7 @@ jobs:
                   py = pf.read()
               if app_slug != "vendor":
                   py = re.sub(r'^\s*mobile_scanner:.*\n?', '', py, flags=re.M)
-                  py = re.sub(r'^\s*assets:\n\s*-\s*assets/catalog\.json\n?', '', py, flags=re.M)
+                  py = re.sub(r'^\s*-\s*assets/catalog\.json\n?', '', py, flags=re.M)
               if app_slug == "admin":
                   py = re.sub(r'^\s*flutter_webrtc:.*\n?', '', py, flags=re.M)
               with open("pubspec.yaml", "w", encoding="utf-8") as pf:
