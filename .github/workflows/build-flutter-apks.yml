@@ -1,4 +1,4 @@
-name: Build All 4 ApnaBazar Native Flutter Apps (v22.16.1 — Fixed Assets & Zero-429)
+name: Build All 4 ApnaBazar Native Flutter Apps (v22.18.2 — UPI Queries & Fixed Assets)
 
 on:
   push:
@@ -223,6 +223,25 @@ jobs:
           )
           if "IncomingCallActivity" not in xml:
               xml = xml.replace("</application>", native_components + "    </application>", 1)
+
+          upi_queries = (
+              '\n    <queries>\n'
+              '        <intent>\n'
+              '            <action android:name="android.intent.action.VIEW" />\n'
+              '            <data android:scheme="upi" />\n'
+              '        </intent>\n'
+              '        <intent>\n'
+              '            <action android:name="android.intent.action.VIEW" />\n'
+              '            <data android:scheme="https" />\n'
+              '        </intent>\n'
+              '        <intent>\n'
+              '            <action android:name="android.intent.action.DIAL" />\n'
+              '            <data android:scheme="tel" />\n'
+              '        </intent>\n'
+              '    </queries>\n'
+          )
+          if 'android:scheme="upi"' not in xml:
+              xml = xml.replace("</manifest>", upi_queries + "</manifest>", 1)
 
           with open(mf_path, "w", encoding="utf-8") as f:
               f.write(xml)
